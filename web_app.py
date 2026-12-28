@@ -189,7 +189,7 @@ def _tokenize_keywords(text: str) -> set[str]:
 
 def _strip_snippet_date_prefix(text: str) -> str:
     cleaned = re.sub(
-        r"^(?:[A-Z][a-z]+\s+\d{1,2},\s+\d{4}|\d+\s+(?:second|minute|hour|day|week|month|year)s?\s+ago)\s*[-–—·•]\s*",
+        r"^(?:[A-Z][a-z]+\s+\d{1,2},\s+\d{4}|\d+\s+(?:second|minute|hour|day|week|month|year)s?\s+ago)\s*[-–—·•\u00b7]\s*",
         "",
         text.strip(),
     )
@@ -284,12 +284,10 @@ def synthesize_web_answer(
     # Sort best-matching sentences first and pick top non-redundant ones
     candidates.sort(key=lambda item: item[0], reverse=True)
 
-    is_news_heavy = all(s.source == "news" for s in sources)
-    picked: list[str] = []
-    picked_word_sets: list[set[str]] = []
-    if is_news_heavy:
-        lines = [f"Here is what I found from live web news for **\"{question}\"**:", ""]
-        for idx, s in enumerate(sources[:5], start=1):
+    news_items = [s for s in sources if s.source == "news"]
+    if len(news_items) >= 2:
+        lines = [f"Here are the **latest live news headlines** for **\"{question}\"**:", ""]
+        for idx, s in enumerate(news_items[:5], start=1):
             date_note = f" *({s.date})*" if s.date else ""
             if s.link:
                 lines.append(f"{idx}. [{s.title}]({s.link}){date_note}")
@@ -299,6 +297,8 @@ def synthesize_web_answer(
         lines.append("_Processed live from the web. Add your own Gemini API key in Settings for deeper AI synthesis._")
         return "\n".join(lines)
 
+    picked: list[str] = []
+    picked_word_sets: list[set[str]] = []
     for _, sent, _ in candidates:
         if len(picked) >= 4:
             break

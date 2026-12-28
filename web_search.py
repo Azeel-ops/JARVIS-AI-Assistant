@@ -27,8 +27,10 @@ from ddgs import DDGS
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/124.0.0.0 Safari/537.36 JARVIS-Assistant/1.0"
+    "Chrome/124.0.0.0 Safari/537.36 JARVIS-Assistant/1.1"
 )
+
+WIKI_USER_AGENT = "JARVIS-AI-Assistant/1.1 (https://github.com/Azeel-ops/JARVIS-AI-Assistant)"
 
 NEWS_HINTS = {
     "today", "yesterday", "tomorrow", "latest", "current", "currently",
@@ -98,8 +100,8 @@ def _is_safe_public_url(url: str) -> bool:
         return False
 
 
-def _http_get_bytes(url: str, timeout: float = 5.0, max_bytes: int = 200_000) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+def _http_get_bytes(url: str, timeout: float = 5.0, max_bytes: int = 200_000, user_agent: str | None = None) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": user_agent or USER_AGENT})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read(max_bytes)
 
@@ -206,7 +208,9 @@ def _search_wikipedia(question: str, max_results: int = 3) -> list[dict[str, str
             "https://en.wikipedia.org/w/api.php"
             f"?action=query&list=search&srsearch={encoded}&format=json&srlimit={max_results}"
         )
-        search_data = json.loads(_http_get_bytes(search_url, timeout=4.5).decode("utf-8", errors="ignore"))
+        search_data = json.loads(
+            _http_get_bytes(search_url, timeout=5.0, user_agent=WIKI_USER_AGENT).decode("utf-8", errors="ignore")
+        )
         hits = search_data.get("query", {}).get("search", []) or []
         if not hits:
             return []
@@ -219,7 +223,9 @@ def _search_wikipedia(question: str, max_results: int = 3) -> list[dict[str, str
                 "https://en.wikipedia.org/w/api.php"
                 f"?action=query&prop=extracts&exintro=1&explaintext=1&exsentences=4&pageids={ids_param}&format=json"
             )
-            ext_data = json.loads(_http_get_bytes(extract_url, timeout=4.5).decode("utf-8", errors="ignore"))
+            ext_data = json.loads(
+                _http_get_bytes(extract_url, timeout=5.0, user_agent=WIKI_USER_AGENT).decode("utf-8", errors="ignore")
+            )
             pages = ext_data.get("query", {}).get("pages", {}) or {}
             for pid, pinfo in pages.items():
                 extracts_by_id[str(pid)] = re.sub(r"\s+", " ", str(pinfo.get("extract", ""))).strip()
@@ -288,36 +294,59 @@ def _dedupe_results(results: list[dict[str, str]], max_results: int) -> list[dic
 
 def search_web(question: str, max_results: int = 8) -> list[dict[str, str]]:
     """
-    Search the web using DuckDuckGo (`ddgs`) with reliable cloud-friendly
-    fallbacks (DuckDuckGo Instant Answer, Wikipedia Extracts, Google News RSS).
+    Search multiple live web providers IN PARALLEL so answers are fast and
+    dependable on both local PCs and cloud hosts (like Render).
     """
     query = (question or "").strip()
     if not query:
         return []
 
-    combined: list[dict[str, str]] = []
-
-    # Primary live web search
-    ddgs_results = _search_ddgs(query, max_results=max_results)
-    combined.extend(ddgs_results)
-
-    # Always add news RSS for news/current-events queries or if DDGS returned empty
     news_query = _is_news_query(query)
-    if news_query or len(combined) < 2:
+    results_by_provider: dict[str, list[dict[str, str]]] = {}
+
+    tasks = {
+        "ddgs": lambda: _search_ddgs(query, max_results=max_results),
+        "instant_answer": lambda: _search_ddg_instant_answer(query),
+        "wikipedia": lambda: _search_wikipedia(query, max_results=3),
+    }
+    if news_query:
+        tasks["news"] = lambda: _search_google_news_rss(query, max_results=min(6, max_results))
+
+    with ThreadPoolExecutor(max_workers=len(tasks)) as executor:
+        future_map = {executor.submit(fn): name for name, fn in tasks.items()}
+        try:
+            for fut in as_completed(future_map, timeout=7.0):
+                name = future_map[fut]
+                try:
+                    results_by_provider[name] = fut.result() or []
+                except Exception:
+                    results_by_provider[name] = []
+        except TimeoutError:
+            # Keep whatever fast providers already finished instead of failing the request
+            for fut, name in future_map.items():
+                if name not in results_by_provider and fut.done():
+                    try:
+                        results_by_provider[name] = fut.result() or []
+                    except Exception:
+                        results_by_provider[name] = []
+
+    combined: list[dict[str, str]] = []
+    if news_query:
+        # Put real recent news headlines first so users don't get generic category homepages
+        combined.extend(results_by_provider.get("news", []))
+        combined.extend(results_by_provider.get("ddgs", []))
+        combined.extend(results_by_provider.get("instant_answer", []))
+        combined.extend(results_by_provider.get("wikipedia", []))
+    else:
+        # For factual / general questions, combine authoritative direct answers + web
+        combined.extend(results_by_provider.get("instant_answer", []))
+        combined.extend(results_by_provider.get("wikipedia", [])[:2])
+        combined.extend(results_by_provider.get("ddgs", []))
+        combined.extend(results_by_provider.get("wikipedia", [])[2:])
+
+    # Last-resort news fallback if everything else returned empty
+    if not combined and not news_query:
         combined.extend(_search_google_news_rss(query, max_results=min(5, max_results)))
-
-    # Add concise factual sources when DDGS is sparse or for general knowledge
-    if len(combined) < max_results and not news_query:
-        combined.extend(_search_ddg_instant_answer(query))
-        combined.extend(_search_wikipedia(query, max_results=3))
-    elif len(combined) < 3:
-        combined.extend(_search_ddg_instant_answer(query))
-        combined.extend(_search_wikipedia(query, max_results=2))
-
-    # Prioritize direct instant answers/wiki extracts when DDGS failed completely
-    if not ddgs_results:
-        source_order = {"instant_answer": 0, "news": 1 if news_query else 2, "wikipedia": 2 if news_query else 1, "web": 3}
-        combined.sort(key=lambda r: source_order.get(r.get("source", "web"), 4))
 
     return _dedupe_results(combined, max_results=max_results)
 
