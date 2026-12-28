@@ -3,12 +3,14 @@
 A personal AI assistant built with **Python**, **FastAPI**, **Google Gemini**, **DuckDuckGo Web Search**, and **Voice Recognition / Text-to-Speech** — available as both an interactive **web live demo** and a **Windows desktop / CLI assistant**.
 
 <p align="center">
-  <a href="https://YOUR-LIVE-DEMO-URL" target="_blank">
+  <a href="https://jarvis-ai-assistant-u9nb.onrender.com" target="_blank">
     <img src="https://img.shields.io/badge/LIVE%20DEMO-Click%20to%20Launch%20J.A.R.V.I.S.-00D9FF?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Click to See Live Demo" />
   </a>
 </p>
 
-> **Replace `https://YOUR-LIVE-DEMO-URL` above** with your deployed Render or Hugging Face Spaces URL once deployed (instructions below — takes ~2 minutes).
+<p align="center">
+  <a href="https://jarvis-ai-assistant-u9nb.onrender.com" target="_blank"><strong>👉 Click here to see the Live Demo</strong></a>
+</p>
 
 ---
 
