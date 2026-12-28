@@ -1,0 +1,25 @@
+# Secrets & environment
+.env
+.env.*
+!.env.example
+
+# Local SQLite databases (may contain personal memories/tasks)
+*.db
+*.sqlite
+*.sqlite3
+
+# Python cache & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# OS & local clutter
+*.lnk
+New Text Document.txt
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
