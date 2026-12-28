@@ -218,6 +218,46 @@ html, body {
   text-overflow: ellipsis;
 }
 
+.mic-meter-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.mic-meter-wrap[hidden] {
+  display: none;
+}
+
+.mic-meter-label {
+  font-size: 0.65rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--green);
+}
+
+.mic-meter-track {
+  flex: 1;
+  max-width: 220px;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+}
+
+.mic-meter-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--cyan), var(--green));
+  transition: width 0.08s linear;
+}
+
+.mic-meter-status {
+  font-size: 0.7rem;
+  color: var(--text-muted);
+}
+
 .voice-controls {
   display: flex;
   flex-wrap: wrap;

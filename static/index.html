@@ -40,6 +40,13 @@
           <div class="hud-info">
             <div class="status-text" id="statusText">Ready</div>
             <div class="status-hint" id="statusHint">Auto Mode: chats personally with you, or surfs the web when you ask for news or stats.</div>
+            <div class="mic-meter-wrap" id="micMeterWrap" hidden aria-label="Live microphone input level">
+              <span class="mic-meter-label">MIC</span>
+              <div class="mic-meter-track">
+                <div class="mic-meter-fill" id="micMeterFill"></div>
+              </div>
+              <span class="mic-meter-status" id="micMeterStatus">Active</span>
+            </div>
           </div>
           <div class="voice-controls">
             <button class="btn btn-voice-toggle" id="voiceReplyBtn" type="button" aria-pressed="false" title="Toggle automatic voice replies">🔇 Voice Reply: OFF</button>

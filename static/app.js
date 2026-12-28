@@ -18,9 +18,14 @@
   let activeMode = "auto";
   let isBusy = false;
   let isVoiceActive = false;
+  let isPausedForSpeech = false;
   let recognition = null;
   let abortController = null;
   let activeSpeakBtn = null;
+  let micStream = null;
+  let audioCtx = null;
+  let analyserNode = null;
+  let meterRafId = null;
 
   // Elements
   const chatLog = document.getElementById("chatLog");
@@ -33,6 +38,9 @@
   const clearChatBtn = document.getElementById("clearChatBtn");
   const statusText = document.getElementById("statusText");
   const statusHint = document.getElementById("statusHint");
+  const micMeterWrap = document.getElementById("micMeterWrap");
+  const micMeterFill = document.getElementById("micMeterFill");
+  const micMeterStatus = document.getElementById("micMeterStatus");
   const arcReactor = document.getElementById("arcReactor");
   const engineBadge = document.getElementById("engineBadge");
   const sideDrawer = document.getElementById("sideDrawer");
@@ -460,10 +468,18 @@
       activeSpeakBtn.textContent = "⏹ Stop";
       activeSpeakBtn.classList.add("speaking");
     }
-    utterance.onstart = () => setStatus("Speaking...", "speaking", "Press STOP or Esc to interrupt.");
+    utterance.onstart = () => {
+      if (isVoiceActive && recognition) {
+        isPausedForSpeech = true;
+        try { recognition.stop(); } catch {}
+      }
+      setStatus("Speaking...", "speaking", "Press STOP or Esc to interrupt.");
+    };
     utterance.onend = () => {
       resetSpeakButton();
       if (isVoiceActive) {
+        isPausedForSpeech = false;
+        try { recognition && recognition.start(); } catch {}
         setStatus("Listening...", "listening", "Speak your next question.");
       } else {
         setStatus("Ready", "idle", "Auto Mode: chats personally, or surfs the web for news & stats.");
@@ -471,9 +487,93 @@
     };
     utterance.onerror = () => {
       resetSpeakButton();
-      setStatus("Ready", "idle");
+      if (isVoiceActive) {
+        isPausedForSpeech = false;
+        try { recognition && recognition.start(); } catch {}
+        setStatus("Listening...", "listening", "Speak your next question.");
+      } else {
+        setStatus("Ready", "idle");
+      }
     };
     window.speechSynthesis.speak(utterance);
+  }
+
+  // Live microphone verification & level meter
+  function stopMicMeter() {
+    if (meterRafId !== null) {
+      cancelAnimationFrame(meterRafId);
+      meterRafId = null;
+    }
+    if (audioCtx) {
+      try { audioCtx.close(); } catch {}
+      audioCtx = null;
+    }
+    analyserNode = null;
+    if (micStream) {
+      micStream.getTracks().forEach((track) => {
+        try { track.stop(); } catch {}
+      });
+      micStream = null;
+    }
+    micMeterFill.style.width = "0%";
+    micMeterWrap.hidden = true;
+  }
+
+  async function verifyAndStartMicMeter() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      return { ok: true, label: "Browser mic API unavailable (using Speech API directly)" };
+    }
+    try {
+      stopMicMeter();
+      micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const tracks = micStream.getAudioTracks();
+      const deviceLabel = tracks[0] && tracks[0].label ? tracks[0].label : "Microphone connected";
+
+      const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
+      if (AudioContextCtor) {
+        audioCtx = new AudioContextCtor();
+        const source = audioCtx.createMediaStreamSource(micStream);
+        analyserNode = audioCtx.createAnalyser();
+        analyserNode.fftSize = 256;
+        source.connect(analyserNode);
+
+        const data = new Uint8Array(analyserNode.frequencyBinCount);
+        micMeterWrap.hidden = false;
+        micMeterStatus.textContent = deviceLabel.length > 28 ? deviceLabel.slice(0, 28) + "…" : deviceLabel;
+
+        const updateMeter = () => {
+          if (!analyserNode || !isVoiceActive) return;
+          analyserNode.getByteFrequencyData(data);
+          let sum = 0;
+          for (let i = 0; i < data.length; i++) sum += data[i];
+          const avg = sum / data.length;
+          const pct = Math.min(100, Math.round((avg / 75) * 100));
+          micMeterFill.style.width = `${pct}%`;
+          meterRafId = requestAnimationFrame(updateMeter);
+        };
+        updateMeter();
+      }
+
+      return { ok: true, label: deviceLabel };
+    } catch (err) {
+      const name = err && err.name ? err.name : "";
+      if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+        return {
+          ok: false,
+          message: "Microphone permission was **blocked**. Click the lock/settings icon next to the URL in your browser, set **Microphone → Allow**, then click **START VOICE** again.",
+        };
+      }
+      if (name === "NotFoundError" || name === "DevicesNotFoundError") {
+        return {
+          ok: false,
+          message: "No microphone was detected. Check that your mic is plugged in and enabled in Windows **Sound Settings**.",
+        };
+      }
+      return {
+        ok: false,
+        message: `Could not access your microphone (${name || err.message || "unknown error"}). Make sure no other app is locking it.`,
+      };
+    }
   }
 
   // Speech recognition (STT)
@@ -481,14 +581,29 @@
     const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechRec) return null;
     const rec = new SpeechRec();
-    rec.lang = "en-US";
-    rec.interimResults = false;
+    const browserLang = (navigator.language || "en-US").trim();
+    rec.lang = browserLang.toLowerCase().startsWith("en") ? browserLang : "en-US";
+    rec.interimResults = true;
     rec.continuous = true;
 
     rec.onresult = (event) => {
-      const last = event.results[event.results.length - 1];
-      if (!last || !last.isFinal) return;
-      const transcript = last[0].transcript.trim();
+      let interim = "";
+      let finalText = "";
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const result = event.results[i];
+        if (!result || !result[0]) continue;
+        if (result.isFinal) {
+          finalText += result[0].transcript;
+        } else {
+          interim += result[0].transcript;
+        }
+      }
+
+      if (interim.trim()) {
+        setStatus("Listening...", "listening", `Hearing: "${interim.trim()}"`);
+      }
+
+      const transcript = finalText.trim();
       if (!transcript) return;
       if (["stop jarvis", "exit", "goodbye"].includes(transcript.toLowerCase())) {
         stopAll();
@@ -500,16 +615,27 @@
 
     rec.onerror = (event) => {
       if (event.error === "no-speech" || event.error === "aborted") return;
-      setStatus("Mic error", "idle", `Speech recognition error: ${event.error}`);
+      const errMap = {
+        "not-allowed": "Microphone access denied. Allow Microphone permission in your browser address bar.",
+        "service-not-allowed": "Speech recognition service is blocked in this browser. Try Chrome or Edge.",
+        "audio-capture": "No microphone audio detected. Check your default mic in Sound Settings.",
+        "network": "Speech recognition requires an active internet connection.",
+      };
+      const friendly = errMap[event.error] || `Speech recognition error: ${event.error}`;
+      setStatus("Mic error", "idle", friendly);
+      appendMessage("assistant", friendly, { isError: true, tag: "Mic Check" });
       isVoiceActive = false;
+      isPausedForSpeech = false;
+      stopMicMeter();
     };
 
     rec.onend = () => {
-      if (isVoiceActive) {
+      if (isVoiceActive && !isPausedForSpeech) {
         try {
           rec.start();
         } catch {
           isVoiceActive = false;
+          stopMicMeter();
           setStatus("Ready", "idle");
         }
       }
@@ -518,35 +644,48 @@
     return rec;
   }
 
-  function startVoice() {
+  async function startVoice() {
     if (!recognition) {
       recognition = initSpeechRecognition();
     }
     if (!recognition) {
       appendMessage(
         "assistant",
-        "Your browser doesn't support Speech Recognition. Try **Chrome** or **Edge**, or type your message below.",
-        { tag: "Voice" }
+        "Your browser doesn't support Speech Recognition. Please open this live demo in **Google Chrome** or **Microsoft Edge** (HTTPS) to use voice input.",
+        { isError: true, tag: "Mic Check" }
       );
       return;
     }
     stopSpeaking();
+    setStatus("Checking microphone...", "thinking", "Requesting microphone permission...");
+
+    const micCheck = await verifyAndStartMicMeter();
+    if (!micCheck.ok) {
+      isVoiceActive = false;
+      setStatus("Mic blocked", "idle", "Allow microphone access and retry.");
+      appendMessage("assistant", micCheck.message, { isError: true, tag: "Mic Check" });
+      return;
+    }
+
     // Automatically enable voice replies when starting a live voice session
     setVoiceReplyEnabled(true);
     isVoiceActive = true;
+    isPausedForSpeech = false;
     try {
       recognition.start();
-      setStatus("Listening...", "listening", "Say your question aloud (say 'stop jarvis' to end).");
+      setStatus("Listening...", "listening", `Mic verified (${micCheck.label}) — speak now!`);
     } catch {
-      setStatus("Listening...", "listening");
+      setStatus("Listening...", "listening", "Speak your question aloud (say 'stop jarvis' to end).");
     }
   }
 
   function stopAll() {
     isVoiceActive = false;
+    isPausedForSpeech = false;
     if (recognition) {
       try { recognition.stop(); } catch {}
     }
+    stopMicMeter();
     stopSpeaking();
     if (abortController) {
       abortController.abort();
