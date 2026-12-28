@@ -11,6 +11,7 @@ Public live-demo backend combining all features of the JARVIS project:
 - Isolated per-visitor memories & tasks stored in the visitor's browser localStorage
 """
 
+import base64
 from datetime import datetime
 from pathlib import Path
 import re
@@ -21,6 +22,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from google import genai
+from google.genai import types
 from pydantic import BaseModel, Field
 
 from web_search import research_web, search_web
@@ -112,6 +114,13 @@ class ChatRequest(BaseModel):
 class SearchRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=300)
     max_results: int = Field(default=6, ge=1, le=10)
+
+
+class TranscribeRequest(BaseModel):
+    audio_base64: str = Field(..., min_length=16, max_length=7_000_000)
+    mime_type: str = Field(default="audio/webm", max_length=100)
+    api_key: Optional[str] = Field(default=None, max_length=300)
+    model: str = Field(default=DEFAULT_MODEL, max_length=80)
 
 
 class SearchResult(BaseModel):
@@ -708,6 +717,44 @@ def health_check():
         "default_model": DEFAULT_MODEL,
         "available_models": sorted(ALLOWED_MODELS),
     }
+
+
+@app.post("/api/transcribe")
+def api_transcribe(req: TranscribeRequest):
+    user_api_key = (req.api_key or "").strip()
+    if not user_api_key:
+        raise HTTPException(
+            status_code=400,
+            detail="Add your Gemini API key in Settings to use universal voice transcription in this browser.",
+        )
+
+    try:
+        audio_bytes = base64.b64decode(req.audio_base64, validate=True)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid audio data received.")
+
+    if not audio_bytes or len(audio_bytes) > 5 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="Audio clip must be between 1 byte and 5 MB.")
+
+    clean_mime = req.mime_type.split(";")[0].strip().lower()
+    if not clean_mime.startswith("audio/"):
+        clean_mime = "audio/webm"
+
+    chosen_model = req.model if req.model in ALLOWED_MODELS else DEFAULT_MODEL
+    try:
+        client = genai.Client(api_key=user_api_key)
+        response = client.models.generate_content(
+            model=chosen_model,
+            contents=[
+                "Transcribe the spoken words accurately. Return ONLY the plain transcript text with no commentary.",
+                types.Part.from_bytes(data=audio_bytes, mime_type=clean_mime),
+            ],
+        )
+        transcript = (response.text or "").strip()
+        return {"transcript": transcript}
+    except Exception as error:
+        safe_msg = sanitize_error(error, user_api_key)
+        raise HTTPException(status_code=502, detail=safe_msg)
 
 
 @app.post("/api/search", response_model=list[SearchResult])

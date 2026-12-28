@@ -26,6 +26,10 @@
   let audioCtx = null;
   let analyserNode = null;
   let meterRafId = null;
+  let mediaRecorder = null;
+  let recordedChunks = [];
+  let isFallbackRecording = false;
+  let shouldTranscribeOnStop = false;
 
   // Elements
   const chatLog = document.getElementById("chatLog");
@@ -615,11 +619,36 @@
 
     rec.onerror = (event) => {
       if (event.error === "no-speech" || event.error === "aborted") return;
+
+      // In embedded browser panes / Brave / plain Chromium, SpeechRecognition fires "network"
+      // even when online because those browsers lack Google's proprietary speech API key.
+      if (event.error === "network" || event.error === "service-not-allowed") {
+        const savedKey = (localStorage.getItem(STORAGE_KEYS.apiKey) || "").trim();
+        isVoiceActive = false;
+        isPausedForSpeech = false;
+        if (savedKey && typeof MediaRecorder !== "undefined" && micStream) {
+          appendMessage(
+            "assistant",
+            "Built-in browser speech service isn't available in this browser pane, so I switched to **Universal Mic Recording** using your Gemini API key. Click **SEND VOICE** when you finish speaking!",
+            { tag: "Mic Check" }
+          );
+          startRecorderFallback();
+          return;
+        }
+        stopMicMeter();
+        const hint =
+          "This browser returned a speech-service **`" + event.error + "`** error — common in **embedded browser panes, Brave, or plain Chromium** even when your internet works.\n\n" +
+          "**2 easy fixes:**\n" +
+          "1. Open **[jarvis-ai-assistant-u9nb.onrender.com](https://jarvis-ai-assistant-u9nb.onrender.com)** in **Google Chrome** or **Microsoft Edge** for free built-in voice input.\n" +
+          "2. **Or** add your free Gemini API key in **Settings** — then voice recording & transcription works in **any browser**!";
+        setStatus("Browser speech blocked", "idle", "Open in Chrome/Edge or add Gemini key in Settings.");
+        appendMessage("assistant", hint, { isError: true, tag: "Mic Check" });
+        return;
+      }
+
       const errMap = {
         "not-allowed": "Microphone access denied. Allow Microphone permission in your browser address bar.",
-        "service-not-allowed": "Speech recognition service is blocked in this browser. Try Chrome or Edge.",
         "audio-capture": "No microphone audio detected. Check your default mic in Sound Settings.",
-        "network": "Speech recognition requires an active internet connection.",
       };
       const friendly = errMap[event.error] || `Speech recognition error: ${event.error}`;
       setStatus("Mic error", "idle", friendly);
@@ -644,18 +673,120 @@
     return rec;
   }
 
-  async function startVoice() {
-    if (!recognition) {
-      recognition = initSpeechRecognition();
-    }
-    if (!recognition) {
+  function resetStartVoiceBtn() {
+    startVoiceBtn.textContent = "START VOICE";
+    startVoiceBtn.classList.remove("btn-stop");
+    startVoiceBtn.classList.add("btn-start");
+  }
+
+  function blobToBase64(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        const result = String(reader.result || "");
+        const comma = result.indexOf(",");
+        resolve(comma >= 0 ? result.slice(comma + 1) : result);
+      };
+      reader.onerror = () => reject(new Error("Failed to read recorded audio."));
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  function startRecorderFallback() {
+    if (!micStream || typeof MediaRecorder === "undefined") {
+      stopMicMeter();
       appendMessage(
         "assistant",
-        "Your browser doesn't support Speech Recognition. Please open this live demo in **Google Chrome** or **Microsoft Edge** (HTTPS) to use voice input.",
+        "Audio recording isn't available in this browser. Please open this app in **Google Chrome** or **Microsoft Edge**.",
         { isError: true, tag: "Mic Check" }
       );
       return;
     }
+
+    try {
+      recordedChunks = [];
+      shouldTranscribeOnStop = false;
+      const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+        ? "audio/webm;codecs=opus"
+        : MediaRecorder.isTypeSupported("audio/webm")
+        ? "audio/webm"
+        : "";
+      mediaRecorder = mimeType
+        ? new MediaRecorder(micStream, { mimeType })
+        : new MediaRecorder(micStream);
+
+      mediaRecorder.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) recordedChunks.push(e.data);
+      };
+
+      mediaRecorder.onstop = async () => {
+        const doTranscribe = shouldTranscribeOnStop;
+        const chunks = recordedChunks;
+        const mime = (mediaRecorder && mediaRecorder.mimeType) || "audio/webm";
+        recordedChunks = [];
+        mediaRecorder = null;
+        isFallbackRecording = false;
+        shouldTranscribeOnStop = false;
+        resetStartVoiceBtn();
+        stopMicMeter();
+
+        if (!doTranscribe || !chunks.length) return;
+
+        const savedKey = (localStorage.getItem(STORAGE_KEYS.apiKey) || "").trim();
+        setStatus("Transcribing voice...", "thinking", "Converting your audio with Gemini...");
+        try {
+          const blob = new Blob(chunks, { type: mime });
+          const base64Audio = await blobToBase64(blob);
+          const resp = await fetch("/api/transcribe", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              audio_base64: base64Audio,
+              mime_type: mime,
+              api_key: savedKey,
+              model: modelSelect.value,
+            }),
+          });
+          const data = await resp.json();
+          if (!resp.ok) throw new Error(data.detail || "Transcription failed.");
+          const transcript = String(data.transcript || "").trim();
+          if (!transcript) {
+            appendMessage("assistant", "I couldn't hear any words in that clip. Please try speaking closer to the mic.", { tag: "Mic Check" });
+            setStatus("Ready", "idle");
+            return;
+          }
+          sendMessage(transcript, true);
+        } catch (err) {
+          appendMessage("assistant", err.message || "Audio transcription failed.", { isError: true, tag: "Mic Check" });
+          setStatus("Ready", "idle");
+        }
+      };
+
+      isFallbackRecording = true;
+      isVoiceActive = true;
+      setVoiceReplyEnabled(true);
+      startVoiceBtn.textContent = "SEND VOICE";
+      startVoiceBtn.classList.remove("btn-start");
+      startVoiceBtn.classList.add("btn-stop");
+      mediaRecorder.start();
+      setStatus("Recording...", "listening", "Speak your question, then click SEND VOICE.");
+    } catch (err) {
+      stopMicMeter();
+      resetStartVoiceBtn();
+      isFallbackRecording = false;
+      appendMessage("assistant", `Could not start recording: ${err.message || err}`, { isError: true, tag: "Mic Check" });
+    }
+  }
+
+  async function startVoice() {
+    // If universal fallback recorder is currently active, clicking stops & sends audio
+    if (isFallbackRecording && mediaRecorder && mediaRecorder.state === "recording") {
+      shouldTranscribeOnStop = true;
+      isVoiceActive = false;
+      mediaRecorder.stop();
+      return;
+    }
+
     stopSpeaking();
     setStatus("Checking microphone...", "thinking", "Requesting microphone permission...");
 
@@ -664,6 +795,24 @@
       isVoiceActive = false;
       setStatus("Mic blocked", "idle", "Allow microphone access and retry.");
       appendMessage("assistant", micCheck.message, { isError: true, tag: "Mic Check" });
+      return;
+    }
+
+    if (!recognition) {
+      recognition = initSpeechRecognition();
+    }
+    if (!recognition) {
+      const savedKey = (localStorage.getItem(STORAGE_KEYS.apiKey) || "").trim();
+      if (savedKey && typeof MediaRecorder !== "undefined") {
+        startRecorderFallback();
+        return;
+      }
+      stopMicMeter();
+      appendMessage(
+        "assistant",
+        "Your browser doesn't support built-in Speech Recognition. Open **[jarvis-ai-assistant-u9nb.onrender.com](https://jarvis-ai-assistant-u9nb.onrender.com)** in **Google Chrome** or **Microsoft Edge** — or add your Gemini API key in **Settings** for universal voice recording!",
+        { isError: true, tag: "Mic Check" }
+      );
       return;
     }
 
@@ -682,6 +831,12 @@
   function stopAll() {
     isVoiceActive = false;
     isPausedForSpeech = false;
+    if (mediaRecorder && mediaRecorder.state === "recording") {
+      shouldTranscribeOnStop = false;
+      try { mediaRecorder.stop(); } catch {}
+    }
+    isFallbackRecording = false;
+    resetStartVoiceBtn();
     if (recognition) {
       try { recognition.stop(); } catch {}
     }
