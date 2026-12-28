@@ -484,7 +484,11 @@
     stopSpeaking();
 
     appendMessage("user", trimmed, { tag: fromVoice ? "Voice" : activeMode.toUpperCase() });
-    setStatus(activeMode === "search" ? "Searching the internet..." : "Thinking...", "thinking", "Processing your request...");
+    setStatus(
+      activeMode === "code" ? "Thinking..." : "Searching & processing the web...",
+      "thinking",
+      activeMode === "code" ? "Generating code response..." : "Reading live web results & pages..."
+    );
 
     const userKey = (localStorage.getItem(STORAGE_KEYS.apiKey) || "").trim();
     abortController = new AbortController();
@@ -516,10 +520,18 @@
       const engineTag =
         data.engine === "gemini"
           ? "Gemini Live"
+          : data.engine === "web_agent"
+          ? "Live Web Agent"
           : data.engine === "demo"
           ? "Demo Mode"
           : "Local";
-      const tag = data.used_search ? `${engineTag} • Web Search` : engineTag;
+      const pageSuffix =
+        data.pages_processed > 0
+          ? ` • ${data.pages_processed} page${data.pages_processed === 1 ? "" : "s"} read`
+          : data.used_search
+          ? " • Web Search"
+          : "";
+      const tag = `${engineTag}${pageSuffix}`;
 
       appendMessage("assistant", data.reply, { tag, sources: data.sources });
 
@@ -678,13 +690,12 @@
   function showWelcome() {
     appendMessage(
       "assistant",
-      "Hello! I am **J.A.R.V.I.S.**, your personal AI assistant.\n\n" +
-      "Try this live demo right away:\n" +
-      "- **Live Web Search**: click **Live News** or type `/search ...`\n" +
+      "Hello! I am **J.A.R.V.I.S.**, your personal AI assistant in **Active Web Mode**.\n\n" +
+      "Ask **any question** (by typing or clicking **START VOICE**) and I will automatically **search the web, process live pages, and answer with sources** — even without an API key!\n\n" +
       "- **Memory & Tasks**: use the side panel or `/remember` & `/addtask`\n" +
-      "- **Voice Mode**: click **START VOICE** to speak & hear replies\n" +
+      "- **Coding Mode**: switch to **Code** or type `/code ...`\n" +
       "- **Full Gemini AI**: open **Settings** to plug in your own free Gemini API key (stored only in your browser).",
-      { tag: "System Online" }
+      { tag: "System Online • Active Web" }
     );
   }
 

@@ -2,9 +2,10 @@
 J.A.R.V.I.S. - Web Agent Backend (FastAPI)
 
 Public live-demo backend combining all features of the JARVIS project:
+- Always-on web research in active mode: searches the web, fetches & processes
+  top pages, and synthesizes direct answers with source links
 - Conversational AI powered by the visitor's own Gemini API key (never reads server .env)
-- Built-in interactive Demo Mode (live DuckDuckGo web search, memories, tasks, sample AI replies)
-- Real-time web search via DuckDuckGo (web_search.py)
+- Smart built-in Demo Mode with extractive answer synthesis from live web content
 - Slash commands matching main.py (/remember, /memories, /find, /search, /addtask, /tasks, /done, /deletetask, /code, /help)
 - Browser voice support (Web Speech API STT & TTS) via the frontend UI
 - Isolated per-visitor memories & tasks stored in the visitor's browser localStorage
@@ -22,7 +23,7 @@ from fastapi.staticfiles import StaticFiles
 from google import genai
 from pydantic import BaseModel, Field
 
-from web_search import search_web
+from web_search import research_web, search_web
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -35,21 +36,34 @@ ALLOWED_MODELS = {
     "gemini-2.5-flash-lite",
 }
 
-WEB_SEARCH_KEYWORDS = [
-    "today", "yesterday", "tomorrow", "latest", "current", "currently",
-    "recent", "now", "news", "weather", "price", "score", "result",
-    "live", "updated", "this year", "this month", "this week", "upcoming",
-    "2025", "2026", "2027", "2028", "who is", "what happened",
-    "statistics", "updates", "schedule", "match", "election", "trending",
-    "available", "cricket", "century", "centuries", "record", "ranking",
-    "who won", "how many", "stock", "gold", "president", "prime minister",
-]
+GREETING_PHRASES = {
+    "hi", "hello", "hey", "yo", "sup", "hola", "namaste",
+    "good morning", "good afternoon", "good evening", "good night",
+    "thanks", "thank you", "thx", "bye", "goodbye", "see you", "ok", "okay",
+}
+
+STOP_WORDS = {
+    "a", "an", "the", "is", "are", "was", "were", "be", "been", "being",
+    "what", "who", "whom", "whose", "which", "where", "when", "why", "how",
+    "do", "does", "did", "can", "could", "should", "would", "will", "shall",
+    "have", "has", "had", "in", "on", "at", "to", "for", "of", "with", "by",
+    "from", "as", "about", "into", "through", "over", "after", "before",
+    "tell", "me", "give", "show", "explain", "define", "find", "search",
+    "please", "you", "your", "my", "i", "it", "this", "that", "these", "those",
+    "and", "or", "but", "if", "so", "than", "then", "also", "very", "just",
+}
+
+BOILERPLATE_HINTS = (
+    "cookie", "privacy policy", "terms of service", "sign in", "log in",
+    "subscribe", "newsletter", "all rights reserved", "javascript is disabled",
+    "enable javascript", "accept all", "advertisement", "click here",
+)
 
 
 app = FastAPI(
     title="J.A.R.V.I.S. Personal AI Assistant",
-    description="Web live demo for the JARVIS AI assistant with voice, web search, memory, tasks, and coding mode.",
-    version="1.0.0",
+    description="Web live demo for the JARVIS AI assistant with always-on web research, voice, memory, tasks, and coding mode.",
+    version="1.1.0",
 )
 
 app.add_middleware(
@@ -105,15 +119,17 @@ class SearchResult(BaseModel):
     description: str
     link: str
     date: str = ""
+    source: str = "web"
 
 
 class ChatResponse(BaseModel):
     reply: str
     voice_text: str
     used_search: bool = False
+    pages_processed: int = 0
     sources: list[SearchResult] = Field(default_factory=list)
     mode_used: str = "chat"
-    engine: Literal["gemini", "demo", "local"] = "local"
+    engine: Literal["gemini", "web_agent", "demo", "local"] = "local"
     action: Optional[dict[str, Any]] = None
 
 
@@ -139,23 +155,181 @@ def clean_text_for_voice(text: str) -> str:
     return text.strip()
 
 
-def needs_web_search(question: str) -> bool:
-    q = question.lower()
-    return any(word in q for word in WEB_SEARCH_KEYWORDS)
+def _is_pure_greeting(text: str) -> bool:
+    normalized = re.sub(r"[^\w\s]", "", text.lower()).strip()
+    return normalized in GREETING_PHRASES
 
 
-def run_web_search(query: str, max_results: int = 6) -> list[SearchResult]:
-    raw_results = search_web(query, max_results=max_results)
-    sources: list[SearchResult] = []
-    for item in raw_results or []:
-        if isinstance(item, dict):
-            sources.append(SearchResult(
-                title=str(item.get("title", "")).strip(),
-                description=str(item.get("description", "")).strip(),
-                link=str(item.get("link", "")).strip(),
-                date=str(item.get("date", "")).strip(),
-            ))
-    return sources
+def _is_local_meta_question(text: str) -> bool:
+    q = re.sub(r"[^\w\s]", "", text.lower()).strip()
+    patterns = (
+        "who are you", "what can you do", "what are your features",
+        "what do you remember", "remember about me", "my memories",
+        "my tasks", "show my tasks", "list my tasks",
+        "what time is it", "current time", "todays date", "today date", "what is the date",
+    )
+    return any(p in q for p in patterns)
+
+
+def _should_process_web(question: str, active_mode: str) -> bool:
+    """In active mode (chat or search), process the web for every real question."""
+    if active_mode == "search":
+        return True
+    if active_mode == "code":
+        return False
+    if _is_pure_greeting(question) or _is_local_meta_question(question):
+        return False
+    return len(question.strip()) >= 3
+
+
+def _tokenize_keywords(text: str) -> set[str]:
+    tokens = re.findall(r"[a-z0-9]+", text.lower())
+    return {t for t in tokens if len(t) > 1 and t not in STOP_WORDS}
+
+
+def _strip_snippet_date_prefix(text: str) -> str:
+    cleaned = re.sub(
+        r"^(?:[A-Z][a-z]+\s+\d{1,2},\s+\d{4}|\d+\s+(?:second|minute|hour|day|week|month|year)s?\s+ago)\s*[-–—·•]\s*",
+        "",
+        text.strip(),
+    )
+    return cleaned.strip()
+
+
+def _split_sentences(text: str) -> list[str]:
+    cleaned = _strip_snippet_date_prefix(re.sub(r"\s+", " ", (text or "")).strip())
+    if not cleaned:
+        return []
+    parts = re.split(r"(?<=[.!?])\s+", cleaned)
+    return [_strip_snippet_date_prefix(p) for p in parts if len(p.strip()) >= 35]
+
+
+def _jaccard_similarity(a: set[str], b: set[str]) -> float:
+    if not a or not b:
+        return 0.0
+    return len(a & b) / len(a | b)
+
+
+def _normalize_for_dedupe(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()[:90]
+
+
+def synthesize_web_answer(
+    question: str,
+    sources: list[SearchResult],
+    page_excerpts: list[dict[str, str]],
+) -> str:
+    """
+    Build a concise, direct, readable answer from live search snippets and
+    fetched webpage excerpts (used in active mode when no Gemini API key is set).
+    """
+    keywords = _tokenize_keywords(question)
+    q_phrase = " ".join(re.findall(r"[a-z0-9]+", question.lower()))
+
+    candidates: list[tuple[float, str, str]] = []
+    seen_sentences: set[str] = set()
+
+    def add_candidate(sentence: str, source_type: str, title: str) -> None:
+        s = sentence.strip()
+        if len(s) < 35 or len(s) > 360:
+            return
+        low = s.lower()
+        if any(bad in low for bad in BOILERPLATE_HINTS):
+            return
+        norm = _normalize_for_dedupe(s)
+        if not norm or norm in seen_sentences:
+            return
+        seen_sentences.add(norm)
+
+        s_words = _tokenize_keywords(s)
+        overlap = len(keywords & s_words) / max(len(keywords), 1) if keywords else 0.5
+        if keywords and overlap == 0 and source_type not in ("instant_answer", "wikipedia"):
+            return
+
+        score = overlap * 10.0
+        if q_phrase and len(q_phrase) >= 6 and q_phrase in low:
+            score += 4.0
+        if source_type == "instant_answer":
+            score += 5.0
+        elif source_type == "wikipedia":
+            score += 3.5
+        elif source_type == "web":
+            score += 2.0
+        elif source_type == "news":
+            score += 2.5
+        elif source_type == "page":
+            score += 1.5
+
+        if 60 <= len(s) <= 240:
+            score += 1.0
+
+        candidates.append((score, s, title))
+
+    # 1. Add snippets from search providers
+    for src in sources:
+        if src.source == "news":
+            headline = src.description or src.title
+            if headline:
+                date_prefix = f"({src.date}) " if src.date else ""
+                candidates.append((4.0 if len(candidates) < 3 else 2.5, f"{date_prefix}{headline}", src.title))
+            continue
+        for sent in _split_sentences(src.description):
+            add_candidate(sent, src.source, src.title)
+
+    # 2. Add sentences extracted directly from fetched live web pages
+    for page in page_excerpts:
+        for sent in _split_sentences(page.get("text", "")):
+            add_candidate(sent, "page", page.get("title", ""))
+
+    # Sort best-matching sentences first and pick top non-redundant ones
+    candidates.sort(key=lambda item: item[0], reverse=True)
+
+    is_news_heavy = all(s.source == "news" for s in sources)
+    picked: list[str] = []
+    picked_word_sets: list[set[str]] = []
+    if is_news_heavy:
+        lines = [f"Here is what I found from live web news for **\"{question}\"**:", ""]
+        for idx, s in enumerate(sources[:5], start=1):
+            date_note = f" *({s.date})*" if s.date else ""
+            if s.link:
+                lines.append(f"{idx}. [{s.title}]({s.link}){date_note}")
+            else:
+                lines.append(f"{idx}. **{s.title}**{date_note}")
+        lines.append("")
+        lines.append("_Processed live from the web. Add your own Gemini API key in Settings for deeper AI synthesis._")
+        return "\n".join(lines)
+
+    for _, sent, _ in candidates:
+        if len(picked) >= 4:
+            break
+        s_words = _tokenize_keywords(sent)
+        # Skip near-duplicate sentences across different sites
+        if any(_jaccard_similarity(s_words, existing_words) > 0.6 for existing_words in picked_word_sets):
+            continue
+        picked.append(sent)
+        picked_word_sets.append(s_words)
+
+    if not picked:
+        # Graceful fallback listing raw results
+        lines = [f"Here are the top live web results for **\"{question}\"**:", ""]
+        for idx, s in enumerate(sources[:5], start=1):
+            desc = s.description[:220] + ("..." if len(s.description) > 220 else "")
+            label = f"[{s.title or 'Source'}]({s.link})" if s.link else (s.title or "Source")
+            lines.append(f"{idx}. **{label}** — {desc}")
+        return "\n".join(lines)
+
+    answer_paragraph = " ".join(picked)
+    pages_note = (
+        f" and analyzed {len(page_excerpts)} web page{'s' if len(page_excerpts) != 1 else ''}"
+        if page_excerpts else ""
+    )
+
+    lines = [
+        answer_paragraph,
+        "",
+        f"_Answer processed from {len(sources)} live web source{'s' if len(sources) != 1 else ''}{pages_note}. Add your own Gemini API key in Settings for full conversational AI synthesis._",
+    ]
+    return "\n".join(lines)
 
 
 def format_memories(memories: list[MemoryItem]) -> str:
@@ -187,31 +361,15 @@ def sanitize_error(error: Exception, api_key: str) -> str:
     return f"Gemini request failed: {msg[:240]}"
 
 
-def generate_demo_reply(
+def generate_local_reply(
     question: str,
     mode: str,
-    sources: list[SearchResult],
     memories: list[MemoryItem],
     tasks: list[TaskItem],
 ) -> str:
-    """Interactive fallback when visitor has not added a Gemini API key."""
+    """Handle greetings, meta-questions, and coding demo without needing search."""
     q = question.lower().strip()
     now = datetime.now()
-
-    if sources:
-        lines = [
-            f"Here are the **live web search results** for \"{question}\":",
-            "",
-        ]
-        for idx, s in enumerate(sources[:5], start=1):
-            desc = s.description[:220] + ("..." if len(s.description) > 220 else "")
-            link_md = f"[{s.title or 'Source'}]({s.link})" if s.link else (s.title or "Source")
-            lines.append(f"{idx}. **{link_md}** — {desc}")
-        lines.append("")
-        lines.append(
-            "_Demo Mode performed a real DuckDuckGo search. Add your free Gemini API key in Settings for synthesized AI answers._"
-        )
-        return "\n".join(lines)
 
     if mode == "code":
         return (
@@ -226,15 +384,11 @@ def generate_demo_reply(
             "Add your own free **Gemini API key** in **Settings** to get live step-by-step code generation, debugging, and explanations."
         )
 
-    if any(g in q for g in ("hello", "hi", "hey", "good morning", "good evening", "good afternoon")):
+    if _is_pure_greeting(question):
         return (
-            "Hello! I am **J.A.R.V.I.S.**, running in **Interactive Demo Mode**.\n\n"
-            "Even without an API key, you can try:\n"
-            "- **Live Web Search**: ask about news/weather or run `/search latest AI news`\n"
-            "- **Memory System**: `/remember Name | Your Name` or open the **Memory** tab\n"
-            "- **Task Manager**: `/addtask Build portfolio | Deploy live demo | 2026-12-31` or open the **Tasks** tab\n"
-            "- **Voice Mode**: click **START VOICE** to talk using your browser mic & speakers\n\n"
-            "Whenever you're ready for full AI reasoning, click **Settings** and paste your own Gemini API key (stored only in your browser)."
+            "Hello! I am **J.A.R.V.I.S.**, ready in **Active Web Mode**.\n\n"
+            "Ask me **any question** (by text or voice) and I will automatically search and process the web to answer you with live sources!\n"
+            "You can also use `/remember`, `/addtask`, `/code`, or `/help`."
         )
 
     if "time" in q and ("what" in q or "current" in q or "now" in q):
@@ -243,22 +397,19 @@ def generate_demo_reply(
     if "date" in q and ("what" in q or "today" in q):
         return f"Today's date is **{now.strftime('%A, %d %B %Y')}**."
 
-    if "who are you" in q or "what can you do" in q or "help" in q:
+    if "who are you" in q or "what can you do" in q or "your features" in q:
         return (
-            "I am **J.A.R.V.I.S.**, a personal AI assistant built with Python, FastAPI, Google Gemini, DuckDuckGo Search, and Web Speech API.\n\n"
-            "My features include:\n"
-            "- Conversational AI with short-term context\n"
-            "- Automatic live web search with source citations\n"
-            "- Personal memory storage (`/remember`, `/memories`, `/find`)\n"
-            "- Task management (`/addtask`, `/tasks`, `/done`, `/deletetask`)\n"
-            "- Dedicated Coding Assistant mode (`/code`)\n"
-            "- Hands-free voice input & spoken replies\n\n"
+            "I am **J.A.R.V.I.S.**, a personal AI assistant powered by FastAPI, multi-provider live web research, Web Speech API voice, and optional Google Gemini AI.\n\n"
+            "- **Active Web Mode**: every question automatically searches & processes live web pages to answer you\n"
+            "- **Memory & Tasks**: private browser storage (`/remember`, `/addtask`, `/memories`, `/tasks`)\n"
+            "- **Voice Mode**: speak questions and hear replies aloud (`START VOICE`)\n"
+            "- **Coding Mode**: `/code` with your Gemini API key\n\n"
             f"You currently have **{len(memories)}** saved memor{'y' if len(memories) == 1 else 'ies'} and **{len(tasks)}** task{'s' if len(tasks) != 1 else ''} in this browser."
         )
 
     if "memory" in q or "memories" in q or "remember about me" in q:
         if memories:
-            return "Here is what I currently remember about you (from your browser storage):\n\n" + format_memories(memories)
+            return "Here is what I currently remember about you:\n\n" + format_memories(memories)
         return "You haven't saved any memories yet. Try `/remember Goal | Launch my JARVIS demo` or use the **Memory** tab!"
 
     if "task" in q or "todo" in q:
@@ -267,27 +418,25 @@ def generate_demo_reply(
         return "Your task list is empty. Try `/addtask Deploy demo | Push to GitHub | 2026-12-31` or use the **Tasks** tab!"
 
     return (
-        f"Got your message: *\"{question}\"*\n\n"
-        "I'm running in **Demo Mode** right now, so full Gemini AI reasoning is paused to keep the project owner's API key private.\n\n"
-        "You can:\n"
-        "1. Click **Settings** (top-right) and enter your own free [Gemini API key](https://aistudio.google.com/apikey) to unlock full AI answers.\n"
-        "2. Try a **live web search** right now with `/search " + question[:60] + "`.\n"
-        "3. Test **Memory**, **Tasks**, and **Voice** controls right away!"
+        "I couldn't retrieve live web results for that query right now. "
+        "Please try rephrasing your question, or add your own Gemini API key in **Settings**."
     )
 
 
 def build_response(
     reply: str,
     used_search: bool = False,
+    pages_processed: int = 0,
     sources: Optional[list[SearchResult]] = None,
     mode_used: str = "chat",
-    engine: Literal["gemini", "demo", "local"] = "local",
+    engine: Literal["gemini", "web_agent", "demo", "local"] = "local",
     action: Optional[dict[str, Any]] = None,
 ) -> ChatResponse:
     return ChatResponse(
         reply=reply,
         voice_text=clean_text_for_voice(reply),
         used_search=used_search,
+        pages_processed=pages_processed,
         sources=sources or [],
         mode_used=mode_used,
         engine=engine,
@@ -311,10 +460,11 @@ def handle_slash_command(req: ChatRequest) -> Optional[ChatResponse]:
     if msg.lower() == "/help":
         reply = (
             "### Available Commands\n"
+            "- Just ask **any question** — JARVIS automatically searches & processes the web!\n"
             "- `/remember category | information` — Save a personal memory\n"
             "- `/memories` — View all saved memories\n"
             "- `/find keyword` — Search your saved memories\n"
-            "- `/search question` — Search the web live via DuckDuckGo\n"
+            "- `/search question` — Force live web search & page processing\n"
             "- `/addtask title | description | YYYY-MM-DD` — Add a task\n"
             "- `/tasks` — View all tasks\n"
             "- `/done task_id` — Mark a task as completed\n"
@@ -420,6 +570,7 @@ def health_check():
     return {
         "status": "online",
         "service": "JARVIS Web Agent",
+        "web_research": "always-on in active mode",
         "default_model": DEFAULT_MODEL,
         "available_models": sorted(ALLOWED_MODELS),
     }
@@ -430,12 +581,21 @@ def api_search(req: SearchRequest):
     query = req.query.strip()
     if not query:
         raise HTTPException(status_code=400, detail="Search query cannot be empty.")
-    return run_web_search(query, max_results=req.max_results)
+    raw = search_web(query, max_results=req.max_results)
+    return [
+        SearchResult(
+            title=str(item.get("title", "")).strip(),
+            description=str(item.get("description", "")).strip(),
+            link=str(item.get("link", "")).strip(),
+            date=str(item.get("date", "")).strip(),
+            source=str(item.get("source", "web")).strip(),
+        )
+        for item in raw
+    ]
 
 
 @app.post("/api/chat", response_model=ChatResponse)
 def api_chat(req: ChatRequest):
-    # Handle instant local slash commands first
     command_response = handle_slash_command(req)
     if command_response is not None:
         return command_response
@@ -455,20 +615,44 @@ def api_chat(req: ChatRequest):
         if not question:
             return build_response("Please enter a programming question after `/code`.", mode_used="code", engine="local")
 
-    should_search = active_mode == "search" or (active_mode == "chat" and needs_web_search(question))
+    # Always research & process the web in active mode for real questions
     sources: list[SearchResult] = []
+    page_excerpts: list[dict[str, str]] = []
+    should_search = _should_process_web(question, active_mode)
     if should_search:
-        sources = run_web_search(question, max_results=6)
+        research = research_web(question, max_results=6, fetch_pages=3)
+        sources = [
+            SearchResult(
+                title=str(item.get("title", "")).strip(),
+                description=str(item.get("description", "")).strip(),
+                link=str(item.get("link", "")).strip(),
+                date=str(item.get("date", "")).strip(),
+                source=str(item.get("source", "web")).strip(),
+            )
+            for item in research.get("sources", [])
+        ]
+        page_excerpts = research.get("page_excerpts", [])
 
     user_api_key = (req.api_key or "").strip()
     use_demo = req.demo_mode or not user_api_key
 
     if use_demo:
-        demo_reply = generate_demo_reply(question, active_mode, sources, req.memories, req.tasks)
+        if sources:
+            answer = synthesize_web_answer(question, sources, page_excerpts)
+            return build_response(
+                reply=answer,
+                used_search=True,
+                pages_processed=len(page_excerpts),
+                sources=sources,
+                mode_used=active_mode,
+                engine="web_agent",
+            )
+        local_reply = generate_local_reply(question, active_mode, req.memories, req.tasks)
         return build_response(
-            reply=demo_reply,
-            used_search=bool(sources),
-            sources=sources,
+            reply=local_reply,
+            used_search=False,
+            pages_processed=0,
+            sources=[],
             mode_used=active_mode,
             engine="demo",
         )
@@ -480,8 +664,12 @@ def api_chat(req: ChatRequest):
     ) or "No prior conversation."
     memory_context = format_memories(req.memories)
     search_context = "\n\n".join(
-        f"Title: {s.title}\nLink: {s.link}\nDescription: {s.description}"
+        f"Title: {s.title}\nDate: {s.date}\nLink: {s.link}\nSummary: {s.description}"
         for s in sources
+    )
+    pages_context = "\n\n".join(
+        f"Page: {p.get('title', '')}\nURL: {p.get('link', '')}\nExtracted Content: {p.get('text', '')[:1600]}"
+        for p in page_excerpts
     )
 
     if active_mode == "code":
@@ -501,18 +689,21 @@ Instructions:
 4. Help identify and fix programming errors.
 5. Never claim code has been executed or tested unless it has.
 """
-    elif should_search and search_context:
+    elif should_search and (search_context or pages_context):
         prompt = f"""
 You are JARVIS, a personal AI assistant.
 Today's date is {current_date}.
 
-Answer using these live internet search results.
+The user asked a question in active mode. Process the live web search results and extracted web page content below to give a clear, accurate, direct answer.
 
 User question:
 {question}
 
-Search results:
+Live search results:
 {search_context}
+
+Extracted web page content:
+{pages_context or "No full page extracts needed."}
 
 Saved user memories:
 {memory_context}
@@ -521,8 +712,8 @@ Previous conversation:
 {history_text}
 
 Instructions:
-1. Summarize important information clearly and accurately.
-2. Use simple, natural language.
+1. Answer directly and accurately using the provided web information.
+2. Synthesize facts clearly in simple, natural language.
 3. Include relevant source links using Markdown format [Title](URL).
 4. Do not invent facts or pretend outdated info is current.
 """
@@ -541,7 +732,6 @@ Instructions:
 1. Use saved personal information when relevant.
 2. Do not invent personal information or facts.
 3. Answer clearly, helpfully, and conversationally.
-4. If web search was unavailable for a real-time fact, clearly mention that.
 
 User message:
 {question}
@@ -552,6 +742,7 @@ User message:
         return build_response(
             reply=answer,
             used_search=bool(sources),
+            pages_processed=len(page_excerpts),
             sources=sources,
             mode_used=active_mode,
             engine="gemini",
