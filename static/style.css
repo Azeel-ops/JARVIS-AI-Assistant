@@ -220,6 +220,7 @@ html, body {
 
 .voice-controls {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
@@ -251,7 +252,47 @@ html, body {
 
 .btn-start { background: var(--green-btn); }
 .btn-stop { background: var(--red); }
+.btn-voice-toggle {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+}
+.btn-voice-toggle.active {
+  background: rgba(0, 217, 255, 0.16);
+  border-color: var(--cyan);
+  color: var(--cyan);
+  box-shadow: 0 0 12px rgba(0, 217, 255, 0.25);
+}
 .btn-send { background: var(--blue); padding: 10px 20px; }
+
+.speak-msg-btn {
+  margin-left: auto;
+  background: rgba(0, 217, 255, 0.08);
+  border: 1px solid rgba(0, 217, 255, 0.28);
+  color: var(--cyan);
+  border-radius: 999px;
+  padding: 2px 9px;
+  font-size: 0.7rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.speak-msg-btn:hover {
+  background: rgba(0, 217, 255, 0.2);
+}
+.speak-msg-btn.speaking {
+  background: rgba(255, 183, 3, 0.2);
+  border-color: var(--amber);
+  color: var(--amber);
+}
+
+.msg-tag.personal {
+  background: rgba(124, 92, 255, 0.16);
+  color: #c8b8ff;
+}
+.msg-tag.web {
+  background: rgba(0, 255, 153, 0.14);
+  color: var(--green);
+}
 .btn-accent { background: var(--blue); width: 100%; }
 .btn-ghost {
   background: transparent;

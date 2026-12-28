@@ -39,9 +39,10 @@
           </div>
           <div class="hud-info">
             <div class="status-text" id="statusText">Ready</div>
-            <div class="status-hint" id="statusHint">Active Web Mode: ask any question and J.A.R.V.I.S. searches &amp; processes the web automatically.</div>
+            <div class="status-hint" id="statusHint">Auto Mode: chats personally with you, or surfs the web when you ask for news or stats.</div>
           </div>
           <div class="voice-controls">
+            <button class="btn btn-voice-toggle" id="voiceReplyBtn" type="button" aria-pressed="false" title="Toggle automatic voice replies">🔇 Voice Reply: OFF</button>
             <button class="btn btn-start" id="startVoiceBtn" type="button">START VOICE</button>
             <button class="btn btn-stop" id="stopBtn" type="button">STOP</button>
           </div>
@@ -50,15 +51,17 @@
         <!-- Mode Selector + Quick Prompts -->
         <nav class="mode-bar" aria-label="Assistant mode">
           <div class="mode-pills">
-            <button class="mode-pill active" data-mode="chat" type="button">Chat</button>
-            <button class="mode-pill" data-mode="search" type="button">Web Search</button>
+            <button class="mode-pill active" data-mode="auto" type="button" title="Automatically adapts between personal chat and live web search">Auto</button>
+            <button class="mode-pill" data-mode="personal" type="button" title="Always continue personal conversation without searching the web">Personal</button>
+            <button class="mode-pill" data-mode="search" type="button" title="Always surf the web for answers">Web Search</button>
             <button class="mode-pill" data-mode="code" type="button">Code</button>
           </div>
           <div class="quick-actions">
-            <button class="chip" data-prompt="/help" type="button">/help</button>
-            <button class="chip" data-prompt="/search latest AI news today" type="button">Live News</button>
+            <button class="chip" data-prompt="latest AI news today" type="button">Live News</button>
+            <button class="chip" data-prompt="Virat Kohli ODI centuries stats" type="button">Stats</button>
             <button class="chip" data-prompt="/memories" type="button">/memories</button>
             <button class="chip" data-prompt="/tasks" type="button">/tasks</button>
+            <button class="chip" data-prompt="/help" type="button">/help</button>
           </div>
         </nav>
 

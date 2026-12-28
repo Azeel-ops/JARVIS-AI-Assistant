@@ -15,17 +15,19 @@
   let memories = loadJSON(STORAGE_KEYS.memories, []);
   let tasks = loadJSON(STORAGE_KEYS.tasks, []);
   let chatHistory = [];
-  let activeMode = "chat";
+  let activeMode = "auto";
   let isBusy = false;
   let isVoiceActive = false;
   let recognition = null;
   let abortController = null;
+  let activeSpeakBtn = null;
 
   // Elements
   const chatLog = document.getElementById("chatLog");
   const chatForm = document.getElementById("chatForm");
   const messageInput = document.getElementById("messageInput");
   const sendBtn = document.getElementById("sendBtn");
+  const voiceReplyBtn = document.getElementById("voiceReplyBtn");
   const startVoiceBtn = document.getElementById("startVoiceBtn");
   const stopBtn = document.getElementById("stopBtn");
   const clearChatBtn = document.getElementById("clearChatBtn");
@@ -193,7 +195,7 @@
   }
 
   function appendMessage(role, content, options = {}) {
-    const { tag = "", sources = [], isError = false } = options;
+    const { tag = "", tagClass = "", sources = [], isError = false, voiceText = "" } = options;
     const wrapper = document.createElement("article");
     wrapper.className = `msg ${role}${isError ? " error" : ""}`;
 
@@ -206,9 +208,26 @@
 
     if (tag) {
       const badge = document.createElement("span");
-      badge.className = "msg-tag";
+      badge.className = `msg-tag${tagClass ? " " + tagClass : ""}`;
       badge.textContent = tag;
       meta.appendChild(badge);
+    }
+
+    if (role === "assistant" && "speechSynthesis" in window) {
+      const speakBtn = document.createElement("button");
+      speakBtn.type = "button";
+      speakBtn.className = "speak-msg-btn";
+      speakBtn.textContent = "🔊 Speak";
+      speakBtn.title = "Play or stop this reply aloud";
+      const textToRead = voiceText || stripForSpeech(content);
+      speakBtn.addEventListener("click", () => {
+        if (activeSpeakBtn === speakBtn && window.speechSynthesis.speaking) {
+          stopSpeaking();
+          return;
+        }
+        speakText(textToRead, { force: true, button: speakBtn });
+      });
+      meta.appendChild(speakBtn);
     }
 
     const body = document.createElement("div");
@@ -373,25 +392,86 @@
   }
 
   // Speech synthesis (TTS)
+  function stripForSpeech(text) {
+    return String(text || "")
+      .replace(/```[\s\S]*?```/g, " code snippet omitted. ")
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+      .replace(/https?:\/\/\S+/g, "")
+      .replace(/[*_`#>~]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function pickPreferredVoice() {
+    if (!("speechSynthesis" in window)) return null;
+    const voices = window.speechSynthesis.getVoices() || [];
+    if (!voices.length) return null;
+    const preferredNames = ["Google UK English Male", "Google US English", "Microsoft Guy", "Microsoft Mark", "Microsoft Aria", "Microsoft Zira"];
+    for (const name of preferredNames) {
+      const match = voices.find((v) => v.name.includes(name));
+      if (match) return match;
+    }
+    return voices.find((v) => v.lang && v.lang.toLowerCase().startsWith("en")) || voices[0];
+  }
+
+  function syncVoiceReplyUI() {
+    const enabled = Boolean(ttsToggle.checked);
+    voiceReplyBtn.classList.toggle("active", enabled);
+    voiceReplyBtn.setAttribute("aria-pressed", String(enabled));
+    voiceReplyBtn.textContent = enabled ? "🔊 Voice Reply: ON" : "🔇 Voice Reply: OFF";
+  }
+
+  function setVoiceReplyEnabled(enabled) {
+    ttsToggle.checked = Boolean(enabled);
+    saveJSON(STORAGE_KEYS.ttsEnabled, Boolean(enabled));
+    syncVoiceReplyUI();
+    if (!enabled) stopSpeaking();
+  }
+
+  function resetSpeakButton() {
+    if (activeSpeakBtn) {
+      activeSpeakBtn.textContent = "🔊 Speak";
+      activeSpeakBtn.classList.remove("speaking");
+      activeSpeakBtn = null;
+    }
+  }
+
   function stopSpeaking() {
     if ("speechSynthesis" in window) {
       window.speechSynthesis.cancel();
     }
+    resetSpeakButton();
+    if (isVoiceActive) {
+      setStatus("Listening...", "listening", "Speak your next question.");
+    }
   }
 
-  function speakText(text) {
-    if (!ttsToggle.checked || !("speechSynthesis" in window) || !text) return;
+  function speakText(text, options = {}) {
+    const { force = false, button = null } = options;
+    if ((!force && !ttsToggle.checked) || !("speechSynthesis" in window) || !text) return;
     stopSpeaking();
     const utterance = new SpeechSynthesisUtterance(text);
+    const chosenVoice = pickPreferredVoice();
+    if (chosenVoice) utterance.voice = chosenVoice;
     utterance.rate = parseFloat(speechRate.value) || 1.0;
     utterance.pitch = 1.0;
+    activeSpeakBtn = button || null;
+    if (activeSpeakBtn) {
+      activeSpeakBtn.textContent = "⏹ Stop";
+      activeSpeakBtn.classList.add("speaking");
+    }
     utterance.onstart = () => setStatus("Speaking...", "speaking", "Press STOP or Esc to interrupt.");
     utterance.onend = () => {
+      resetSpeakButton();
       if (isVoiceActive) {
         setStatus("Listening...", "listening", "Speak your next question.");
       } else {
-        setStatus("Ready", "idle", "Type a message, use a /command, or click START VOICE.");
+        setStatus("Ready", "idle", "Auto Mode: chats personally, or surfs the web for news & stats.");
       }
+    };
+    utterance.onerror = () => {
+      resetSpeakButton();
+      setStatus("Ready", "idle");
     };
     window.speechSynthesis.speak(utterance);
   }
@@ -451,10 +531,12 @@
       return;
     }
     stopSpeaking();
+    // Automatically enable voice replies when starting a live voice session
+    setVoiceReplyEnabled(true);
     isVoiceActive = true;
     try {
       recognition.start();
-      setStatus("Listening...", "listening", "Say your question aloud (or say 'stop jarvis').");
+      setStatus("Listening...", "listening", "Say your question aloud (say 'stop jarvis' to end).");
     } catch {
       setStatus("Listening...", "listening");
     }
@@ -485,9 +567,19 @@
 
     appendMessage("user", trimmed, { tag: fromVoice ? "Voice" : activeMode.toUpperCase() });
     setStatus(
-      activeMode === "code" ? "Thinking..." : "Searching & processing the web...",
+      activeMode === "personal"
+        ? "Thinking..."
+        : activeMode === "code"
+        ? "Thinking..."
+        : activeMode === "search"
+        ? "Surfing the web..."
+        : "Analyzing...",
       "thinking",
-      activeMode === "code" ? "Generating code response..." : "Reading live web results & pages..."
+      activeMode === "personal"
+        ? "Continuing personal conversation..."
+        : activeMode === "search"
+        ? "Searching & reading live web pages..."
+        : "Adapting: personal chat vs live web search..."
     );
 
     const userKey = (localStorage.getItem(STORAGE_KEYS.apiKey) || "").trim();
@@ -521,28 +613,45 @@
         data.engine === "gemini"
           ? "Gemini Live"
           : data.engine === "web_agent"
-          ? "Live Web Agent"
+          ? "Live Web"
           : data.engine === "demo"
-          ? "Demo Mode"
+          ? "Demo"
           : "Local";
-      const pageSuffix =
-        data.pages_processed > 0
-          ? ` • ${data.pages_processed} page${data.pages_processed === 1 ? "" : "s"} read`
-          : data.used_search
-          ? " • Web Search"
-          : "";
-      const tag = `${engineTag}${pageSuffix}`;
 
-      appendMessage("assistant", data.reply, { tag, sources: data.sources });
+      let intentLabel = "";
+      let tagClass = "";
+      if (data.intent === "personal") {
+        intentLabel = "Personal Chat";
+        tagClass = "personal";
+      } else if (data.intent === "news_stats") {
+        intentLabel = data.pages_processed > 0
+          ? `News & Stats • ${data.pages_processed} page${data.pages_processed === 1 ? "" : "s"} read`
+          : "News & Stats • Web";
+        tagClass = "web";
+      } else if (data.intent === "factual") {
+        intentLabel = "Web Lookup";
+        tagClass = "web";
+      } else if (data.intent === "code") {
+        intentLabel = "Code";
+      }
+
+      const tag = intentLabel ? `${engineTag} • ${intentLabel}` : engineTag;
+
+      appendMessage("assistant", data.reply, {
+        tag,
+        tagClass,
+        sources: data.sources,
+        voiceText: data.voice_text,
+      });
 
       chatHistory.push({ role: "user", text: trimmed });
       chatHistory.push({ role: "assistant", text: data.reply });
       chatHistory = chatHistory.slice(-20);
 
-      if (fromVoice || ttsToggle.checked) {
+      if (ttsToggle.checked) {
         speakText(data.voice_text);
       } else {
-        setStatus("Ready", "idle");
+        setStatus("Ready", "idle", "Tip: click 'Speak' on any reply or toggle Voice Reply ON.");
       }
     } catch (err) {
       if (err.name === "AbortError") {
@@ -566,6 +675,9 @@
     sendMessage(val, false);
   });
 
+  voiceReplyBtn.addEventListener("click", () => {
+    setVoiceReplyEnabled(!ttsToggle.checked);
+  });
   startVoiceBtn.addEventListener("click", startVoice);
   stopBtn.addEventListener("click", stopAll);
 
@@ -678,8 +790,7 @@
   });
 
   ttsToggle.addEventListener("change", () => {
-    saveJSON(STORAGE_KEYS.ttsEnabled, ttsToggle.checked);
-    if (!ttsToggle.checked) stopSpeaking();
+    setVoiceReplyEnabled(ttsToggle.checked);
   });
 
   speechRate.addEventListener("input", () => {
@@ -690,12 +801,12 @@
   function showWelcome() {
     appendMessage(
       "assistant",
-      "Hello! I am **J.A.R.V.I.S.**, your personal AI assistant in **Active Web Mode**.\n\n" +
-      "Ask **any question** (by typing or clicking **START VOICE**) and I will automatically **search the web, process live pages, and answer with sources** — even without an API key!\n\n" +
-      "- **Memory & Tasks**: use the side panel or `/remember` & `/addtask`\n" +
-      "- **Coding Mode**: switch to **Code** or type `/code ...`\n" +
-      "- **Full Gemini AI**: open **Settings** to plug in your own free Gemini API key (stored only in your browser).",
-      { tag: "System Online • Active Web" }
+      "Hello! I am **J.A.R.V.I.S.**, running in **Adaptive Auto Mode**.\n\n" +
+      "- **Personal Chat**: chat normally and I'll continue your personal conversation using your memories & history.\n" +
+      "- **News & Stats**: ask about news, live scores, stats, weather, or prices and I'll automatically **surf the web** for you.\n" +
+      "- **Voice Reply Anytime**: toggle **Voice Reply: ON** at the top, click **Speak** on any reply, or press **START VOICE** for hands-free talk.\n" +
+      "- **Full Gemini AI**: add your own free Gemini API key in **Settings** (stored only in your browser).",
+      { tag: "System Online • Auto Mode", tagClass: "personal" }
     );
   }
 
@@ -712,6 +823,11 @@
 
     const savedTts = loadJSON(STORAGE_KEYS.ttsEnabled, false);
     ttsToggle.checked = Boolean(savedTts);
+    syncVoiceReplyUI();
+
+    if ("speechSynthesis" in window && typeof window.speechSynthesis.onvoiceschanged !== "undefined") {
+      window.speechSynthesis.onvoiceschanged = () => pickPreferredVoice();
+    }
 
     const savedRate = localStorage.getItem(STORAGE_KEYS.speechRate);
     if (savedRate) {

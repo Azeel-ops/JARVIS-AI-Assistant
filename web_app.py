@@ -100,7 +100,7 @@ class TaskItem(BaseModel):
 
 class ChatRequest(BaseModel):
     message: str = Field(..., min_length=1, max_length=4000)
-    mode: Literal["chat", "search", "code"] = "chat"
+    mode: Literal["auto", "chat", "personal", "search", "code"] = "auto"
     history: list[ChatMessage] = Field(default_factory=list, max_length=20)
     memories: list[MemoryItem] = Field(default_factory=list, max_length=200)
     tasks: list[TaskItem] = Field(default_factory=list, max_length=200)
@@ -128,7 +128,8 @@ class ChatResponse(BaseModel):
     used_search: bool = False
     pages_processed: int = 0
     sources: list[SearchResult] = Field(default_factory=list)
-    mode_used: str = "chat"
+    mode_used: str = "auto"
+    intent: Literal["personal", "news_stats", "factual", "code", "command"] = "personal"
     engine: Literal["gemini", "web_agent", "demo", "local"] = "local"
     action: Optional[dict[str, Any]] = None
 
@@ -155,6 +156,56 @@ def clean_text_for_voice(text: str) -> str:
     return text.strip()
 
 
+STRONG_WEB_KEYWORDS = {
+    "news", "headline", "headlines", "breaking", "trending", "weather",
+    "forecast", "temperature", "price", "prices", "stock", "stocks",
+    "crypto", "bitcoin", "gold", "silver", "currency", "exchange",
+    "score", "scores", "match", "matches", "cricket", "football", "soccer",
+    "nba", "fifa", "ipl", "tournament", "championship", "won", "winner",
+    "stats", "stat", "statistics", "record", "records", "ranking", "rankings",
+    "standings", "century", "centuries", "goals", "wickets", "runs",
+    "population", "gdp", "inflation", "election", "votes", "poll",
+    "fixture", "outage", "worth", "2024", "2025", "2026", "2027", "2028",
+}
+
+NEWS_STATS_KEYWORDS = STRONG_WEB_KEYWORDS | {
+    "today", "yesterday", "tomorrow", "latest", "current", "currently",
+    "recent", "live", "update", "updates", "result", "results",
+    "rate", "table", "schedule", "release", "launched", "launch", "happened",
+    "share",
+}
+
+NEWS_STATS_PHRASES = (
+    "who won", "how many", "points table", "net worth", "box office",
+    "strike rate", "batting average", "market cap", "release date",
+    "what happened", "surf the web", "search the web", "look up",
+    "check online", "check the web", "latest version", "current price",
+    "weather in", "news about", "news on", "stats for", "stats of",
+    "score of", "who is leading", "top 10", "top 5", "best right now",
+)
+
+PERSONAL_PHRASES = (
+    "my name", "my goal", "my goals", "my day", "my life", "my study",
+    "my exam", "my project", "my resume", "my job", "my internship",
+    "my friend", "my family", "my hobby", "my favorite", "my favourite",
+    "i am ", "i'm ", "im ", "i feel", "i felt", "i think", "i like",
+    "i love", "i hate", "i want", "i need", "i have to", "help me",
+    "advise me", "give me advice", "motivate me", "cheer me",
+    "about me", "remember me", "do you remember", "how are you",
+    "tell me a joke", "what do you think", "let's chat", "lets chat",
+    "let's talk", "lets talk", "just talking", "chat with me",
+    "continue", "tell me more", "elaborate", "explain more", "go on",
+    "what else", "why did you", "can we talk", "are you there",
+)
+
+FACTUAL_STARTERS = (
+    "what is ", "what are ", "who is ", "who was ", "who invented ",
+    "who discovered ", "who founded ", "who wrote ", "where is ",
+    "when was ", "when did ", "define ", "meaning of ", "capital of ",
+    "history of ", "how does ", "how do ", "difference between ",
+)
+
+
 def _is_pure_greeting(text: str) -> bool:
     normalized = re.sub(r"[^\w\s]", "", text.lower()).strip()
     return normalized in GREETING_PHRASES
@@ -171,15 +222,48 @@ def _is_local_meta_question(text: str) -> bool:
     return any(p in q for p in patterns)
 
 
-def _should_process_web(question: str, active_mode: str) -> bool:
-    """In active mode (chat or search), process the web for every real question."""
-    if active_mode == "search":
-        return True
+def classify_intent(question: str, active_mode: str) -> Literal["personal", "news_stats", "factual", "code"]:
+    """
+    Adaptively route each message:
+    - personal   -> continue personal conversation with memories & history (no web search)
+    - news_stats -> surf the web live for news, stats, scores, prices, weather, current events
+    - factual    -> general-knowledge lookup on the web
+    - code       -> programming assistant
+    """
     if active_mode == "code":
-        return False
-    if _is_pure_greeting(question) or _is_local_meta_question(question):
-        return False
-    return len(question.strip()) >= 3
+        return "code"
+    if active_mode == "search":
+        return "news_stats"
+    if active_mode == "personal":
+        return "personal"
+
+    q_lower = question.lower().strip()
+    if _is_pure_greeting(q_lower) or _is_local_meta_question(q_lower):
+        return "personal"
+
+    words = set(re.findall(r"[a-z0-9]+", q_lower))
+    has_strong_web = bool(words & STRONG_WEB_KEYWORDS) or any(phrase in q_lower for phrase in NEWS_STATS_PHRASES)
+    has_any_web = bool(words & NEWS_STATS_KEYWORDS)
+    is_personal = any(phrase in q_lower for phrase in PERSONAL_PHRASES)
+
+    # Strong news / stats / live-lookup signals always surf the web
+    if has_strong_web:
+        return "news_stats"
+
+    # Personal feelings/plans like "I feel tired today" or "my exam tomorrow" stay personal!
+    if is_personal:
+        return "personal"
+
+    # Other time/current-event signals surf the web
+    if has_any_web:
+        return "news_stats"
+
+    # Clear factual lookup questions
+    if any(q_lower.startswith(prefix) for prefix in FACTUAL_STARTERS):
+        return "factual"
+
+    # Default: continue personal chat smoothly
+    return "personal"
 
 
 def _tokenize_keywords(text: str) -> set[str]:
@@ -361,15 +445,26 @@ def sanitize_error(error: Exception, api_key: str) -> str:
     return f"Gemini request failed: {msg[:240]}"
 
 
+def _find_memory_value(memories: list[MemoryItem], *keywords: str) -> str:
+    for m in memories:
+        cat = m.category.lower()
+        if any(k in cat for k in keywords) and m.information.strip():
+            return m.information.strip()
+    return ""
+
+
 def generate_local_reply(
     question: str,
     mode: str,
     memories: list[MemoryItem],
     tasks: list[TaskItem],
+    history: Optional[list[ChatMessage]] = None,
 ) -> str:
-    """Handle greetings, meta-questions, and coding demo without needing search."""
+    """Warm, context-aware personal chat & local replies (no web search needed)."""
     q = question.lower().strip()
     now = datetime.now()
+    user_name = _find_memory_value(memories, "name", "user")
+    greeting_name = f" {user_name}" if user_name else ""
 
     if mode == "code":
         return (
@@ -385,11 +480,19 @@ def generate_local_reply(
         )
 
     if _is_pure_greeting(question):
+        if any(w in q for w in ("bye", "goodbye", "see you")):
+            return f"Catch you later{greeting_name}! I'll keep your memories and tasks right here whenever you're back."
+        if any(w in q for w in ("thanks", "thank you", "thx")):
+            return f"Always happy to help{greeting_name}! Want to keep chatting, check your tasks, or look up any news or stats?"
         return (
-            "Hello! I am **J.A.R.V.I.S.**, ready in **Active Web Mode**.\n\n"
-            "Ask me **any question** (by text or voice) and I will automatically search and process the web to answer you with live sources!\n"
-            "You can also use `/remember`, `/addtask`, `/code`, or `/help`."
+            f"Hey{greeting_name}! I'm **J.A.R.V.I.S.**, ready in **Adaptive Mode**.\n\n"
+            "- Keep chatting with me personally and I'll stay in **Personal Chat** (using your memories & context).\n"
+            "- Ask me about **news, live scores, stats, weather, or prices** and I'll automatically **surf the web** for you.\n"
+            "- Click **Voice Reply** anytime to hear my answers aloud!"
         )
+
+    if "how are you" in q:
+        return f"Running smoothly and ready to help{greeting_name}! How's your day going?"
 
     if "time" in q and ("what" in q or "current" in q or "now" in q):
         return f"The server time is currently **{now.strftime('%I:%M %p')}** on **{now.strftime('%d %B %Y')}**."
@@ -399,27 +502,56 @@ def generate_local_reply(
 
     if "who are you" in q or "what can you do" in q or "your features" in q:
         return (
-            "I am **J.A.R.V.I.S.**, a personal AI assistant powered by FastAPI, multi-provider live web research, Web Speech API voice, and optional Google Gemini AI.\n\n"
-            "- **Active Web Mode**: every question automatically searches & processes live web pages to answer you\n"
+            "I am **J.A.R.V.I.S.**, your adaptive personal AI assistant:\n\n"
+            "- **Adaptive Chat**: stays in **Personal Chat** for conversations, and automatically **surfs the web** whenever you ask for news, stats, scores, weather, prices, or live facts\n"
+            "- **Voice Replies On Demand**: toggle **Voice Reply** or click **Speak** on any message to hear me respond aloud\n"
             "- **Memory & Tasks**: private browser storage (`/remember`, `/addtask`, `/memories`, `/tasks`)\n"
-            "- **Voice Mode**: speak questions and hear replies aloud (`START VOICE`)\n"
-            "- **Coding Mode**: `/code` with your Gemini API key\n\n"
+            "- **Coding Mode**: switch to **Code** or use `/code`\n\n"
             f"You currently have **{len(memories)}** saved memor{'y' if len(memories) == 1 else 'ies'} and **{len(tasks)}** task{'s' if len(tasks) != 1 else ''} in this browser."
         )
 
-    if "memory" in q or "memories" in q or "remember about me" in q:
+    if "memory" in q or "memories" in q or "remember about me" in q or "do you remember" in q:
         if memories:
-            return "Here is what I currently remember about you:\n\n" + format_memories(memories)
-        return "You haven't saved any memories yet. Try `/remember Goal | Launch my JARVIS demo` or use the **Memory** tab!"
+            return f"Here's what I remember about you{greeting_name}:\n\n" + format_memories(memories)
+        return "You haven't saved any memories yet. Try `/remember Name | Azeel` or use the **Memory** tab!"
 
     if "task" in q or "todo" in q:
         if tasks:
-            return "Here are your current tasks:\n\n" + format_tasks(tasks)
+            return f"Here are your current tasks{greeting_name}:\n\n" + format_tasks(tasks)
         return "Your task list is empty. Try `/addtask Deploy demo | Push to GitHub | 2026-12-31` or use the **Tasks** tab!"
 
+    if any(w in q for w in ("stressed", "tired", "sad", "overwhelmed", "anxious", "exhausted", "bored")):
+        return (
+            f"I hear you{greeting_name}. Take a short breather — breaking things into one small step usually helps a lot. "
+            "If you want, tell me what's on your mind or let's add one quick focus task together."
+        )
+
+    if any(w in q for w in ("joke", "make me laugh")):
+        return "Why do programmers prefer dark mode? Because light attracts bugs."
+
+    if any(p in q for p in ("tell me more", "continue", "elaborate", "go on", "what else")) and history:
+        last_assistant = next((m.text for m in reversed(history) if m.role == "assistant"), "")
+        if last_assistant:
+            snippet = last_assistant.splitlines()[0][:180]
+            return (
+                f"Continuing from where we left off (*\"{snippet}...\"*):\n\n"
+                "I'm in **Personal Demo Mode** right now, so for richer multi-turn personal follow-ups, "
+                "plug your own free Gemini API key into **Settings** — or ask me any follow-up question about **news, stats, or live facts** and I'll surf the web immediately!"
+            )
+
+    if memories and any(p in q for p in ("my ", "i am ", "i'm ", "i like", "i love", "i want", "goal", "help me", "advice")):
+        mem_hint = ", ".join(f"**{m.category}**: {m.information}" for m in memories[:3])
+        return (
+            f"Got it{greeting_name} — keeping your personal context in mind ({mem_hint}), "
+            "I'm staying in **Personal Chat** without searching the web.\n\n"
+            "You can save this note with `/remember Topic | detail`, or add your own Gemini API key in **Settings** for full deep personal conversations. "
+            "And whenever you ask about **news or stats**, I'll automatically switch to live web search!"
+        )
+
     return (
-        "I couldn't retrieve live web results for that query right now. "
-        "Please try rephrasing your question, or add your own Gemini API key in **Settings**."
+        f"Staying in **Personal Chat**{greeting_name} — I noted: *\"{question}\"*\n\n"
+        "Ask me about **news, scores, stats, weather, or prices** and I'll automatically surf the web for live answers. "
+        "For richer personal conversations, add your own free [Gemini API key](https://aistudio.google.com/apikey) in **Settings**!"
     )
 
 
@@ -428,7 +560,8 @@ def build_response(
     used_search: bool = False,
     pages_processed: int = 0,
     sources: Optional[list[SearchResult]] = None,
-    mode_used: str = "chat",
+    mode_used: str = "auto",
+    intent: Literal["personal", "news_stats", "factual", "code", "command"] = "personal",
     engine: Literal["gemini", "web_agent", "demo", "local"] = "local",
     action: Optional[dict[str, Any]] = None,
 ) -> ChatResponse:
@@ -439,6 +572,7 @@ def build_response(
         pages_processed=pages_processed,
         sources=sources or [],
         mode_used=mode_used,
+        intent=intent,
         engine=engine,
         action=action,
     )
@@ -460,7 +594,7 @@ def handle_slash_command(req: ChatRequest) -> Optional[ChatResponse]:
     if msg.lower() == "/help":
         reply = (
             "### Available Commands\n"
-            "- Just ask **any question** — JARVIS automatically searches & processes the web!\n"
+            "- **Auto Mode (default)** — Continues personal chat naturally, or surfs the web automatically when you ask for news, stats, scores, weather, or prices!\n"
             "- `/remember category | information` — Save a personal memory\n"
             "- `/memories` — View all saved memories\n"
             "- `/find keyword` — Search your saved memories\n"
@@ -472,7 +606,7 @@ def handle_slash_command(req: ChatRequest) -> Optional[ChatResponse]:
             "- `/code programming question` — Ask in expert coding mode\n"
             "- `/help` — Show this command list"
         )
-        return build_response(reply, mode_used="command", engine="local")
+        return build_response(reply, mode_used="command", intent="command", engine="local")
 
     if msg.startswith("/remember "):
         details = msg[len("/remember "):]
@@ -570,7 +704,7 @@ def health_check():
     return {
         "status": "online",
         "service": "JARVIS Web Agent",
-        "web_research": "always-on in active mode",
+        "routing": "adaptive (personal chat vs live web news/stats)",
         "default_model": DEFAULT_MODEL,
         "available_models": sorted(ALLOWED_MODELS),
     }
@@ -615,10 +749,11 @@ def api_chat(req: ChatRequest):
         if not question:
             return build_response("Please enter a programming question after `/code`.", mode_used="code", engine="local")
 
-    # Always research & process the web in active mode for real questions
+    # Adaptive routing: stay personal for personal chat, surf the web for news/stats/live facts
+    intent = classify_intent(question, active_mode)
     sources: list[SearchResult] = []
     page_excerpts: list[dict[str, str]] = []
-    should_search = _should_process_web(question, active_mode)
+    should_search = intent in ("news_stats", "factual")
     if should_search:
         research = research_web(question, max_results=6, fetch_pages=3)
         sources = [
@@ -637,7 +772,7 @@ def api_chat(req: ChatRequest):
     use_demo = req.demo_mode or not user_api_key
 
     if use_demo:
-        if sources:
+        if should_search and sources:
             answer = synthesize_web_answer(question, sources, page_excerpts)
             return build_response(
                 reply=answer,
@@ -645,15 +780,17 @@ def api_chat(req: ChatRequest):
                 pages_processed=len(page_excerpts),
                 sources=sources,
                 mode_used=active_mode,
+                intent=intent,
                 engine="web_agent",
             )
-        local_reply = generate_local_reply(question, active_mode, req.memories, req.tasks)
+        local_reply = generate_local_reply(question, active_mode, req.memories, req.tasks, req.history)
         return build_response(
             reply=local_reply,
             used_search=False,
             pages_processed=0,
             sources=[],
             mode_used=active_mode,
+            intent=intent,
             engine="demo",
         )
 
@@ -745,6 +882,7 @@ User message:
             pages_processed=len(page_excerpts),
             sources=sources,
             mode_used=active_mode,
+            intent=intent,
             engine="gemini",
         )
     except Exception as error:
